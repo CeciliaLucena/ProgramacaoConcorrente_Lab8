@@ -15,13 +15,39 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
+type putRequest struct {
+	hash int
+	path string
+}
+
+type getRequest struct {
+	hash int
+	resp chan string
+}
+
 type Client struct {
 	hashMap map[int]string
+	putCh   chan putRequest
+	getCh   chan getRequest
 }
 
 func NewClient(hm map[int]string) *Client {
 	return &Client{
 		hashMap: hm,
+
+		putCh: make(chan putRequest),
+		getCh: make(chan getRequest),
+	}
+}
+
+func (c *Client) Run() {
+	for {
+		select {
+		case req := <-c.putCh:
+			c.hashMap[req.hash] = req.path
+		case req := <-c.getCh:
+			req.resp <- c.hashMap[req.hash]
+		}
 	}
 }
 
@@ -63,7 +89,6 @@ func listarArquivos(diretorio string) []string {
 	return result
 }
 
-// Alteramos essa função para que popule os filepaths assim que o programa inicia
 func generateFilesHashMap(diretorio string) (map[string][]int, map[int]string) {
 	if _, err := os.Stat(diretorio); os.IsNotExist(err) {
 		log.Fatalf("O diretório %s não existe", diretorio)
@@ -126,7 +151,7 @@ func updateServer(conn net.Conn, action string, filePath string, client *Client)
 		return
 	}
 
-	client.hashMap[fileHash] = filePath
+	client.putCh <- putRequest{hash: fileHash, path: filePath}
 
 	fmt.Printf("Server updated: %s - %s\n", action, filePath)
 }
@@ -195,7 +220,9 @@ func (s *Client) handleDownloadRequest(conn net.Conn, decoder *gob.Decoder) {
 		return
 	}
 
-	filePath := s.hashMap[fileHash]
+	respChan := make(chan string)
+	s.getCh <- getRequest{hash: fileHash, resp: respChan}
+	filePath := <-respChan
 
 	file, err := os.Open("./" + filePath)
 	if err != nil {
@@ -320,6 +347,9 @@ func main() {
 	storeHashes(conn, initialHashes)
 
 	server := NewClient(filePaths)
+
+	go server.Run()
+
 	go monitorDirectory(conn, directory, server)
 	go startClientServer(clientPort, server)
 

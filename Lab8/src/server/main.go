@@ -7,22 +7,97 @@ import (
 	"net"
 )
 
+type StoreReq struct {
+	ClientIP string
+	Hashes   []int
+}
+
+type UpdateReq struct {
+	ClientIP string
+	Hash     int
+}
+
+type QueryReq struct {
+	Hash     int
+	RespChan chan []string
+}
+
 type Server struct {
 	hashMap    map[int][]string
 	clientData map[string][]int
+
+	storeCh      chan StoreReq
+	createCh     chan UpdateReq
+	deleteCh     chan UpdateReq
+	queryCh      chan QueryReq
+	disconnectCh chan string
 }
 
 func NewServer() *Server {
 	return &Server{
-		hashMap:    make(map[int][]string),
-		clientData: make(map[string][]int),
+		hashMap:      make(map[int][]string),
+		clientData:   make(map[string][]int),
+		storeCh:      make(chan StoreReq),
+		createCh:     make(chan UpdateReq),
+		deleteCh:     make(chan UpdateReq),
+		queryCh:      make(chan QueryReq),
+		disconnectCh: make(chan string),
+	}
+}
+
+func (s *Server) Run() {
+	for {
+		select {
+		case req := <-s.storeCh:
+			for _, hash := range req.Hashes {
+				if _, exists := s.hashMap[hash]; !exists {
+					s.hashMap[hash] = []string{}
+				}
+				s.hashMap[hash] = append(s.hashMap[hash], req.ClientIP)
+				s.clientData[req.ClientIP] = append(s.clientData[req.ClientIP], hash)
+			}
+			printHashMap(s.hashMap)
+
+		case req := <-s.createCh:
+			if _, exists := s.hashMap[req.Hash]; !exists {
+				s.hashMap[req.Hash] = []string{}
+			}
+			s.hashMap[req.Hash] = append(s.hashMap[req.Hash], req.ClientIP)
+			s.clientData[req.ClientIP] = append(s.clientData[req.ClientIP], req.Hash)
+			fmt.Printf("File created by %s: Hash %d\n", req.ClientIP, req.Hash)
+
+		case req := <-s.deleteCh:
+			if ips, exists := s.hashMap[req.Hash]; exists {
+				for i, ip := range ips {
+					if ip == req.ClientIP {
+						s.hashMap[req.Hash] = append(ips[:i], ips[i+1:]...)
+						break
+					}
+				}
+				if len(s.hashMap[req.Hash]) == 0 {
+					delete(s.hashMap, req.Hash)
+				}
+			}
+			s.clientData[req.ClientIP] = removeFromSlice(s.clientData[req.ClientIP], req.Hash)
+			fmt.Printf("File deleted by %s: Hash %d\n", req.ClientIP, req.Hash)
+
+		case req := <-s.queryCh:
+			ips := s.hashMap[req.Hash]
+
+			result := make([]string, len(ips))
+			copy(result, ips)
+			req.RespChan <- result
+
+		case clientIP := <-s.disconnectCh:
+			s.cleanupClientData(clientIP)
+		}
 	}
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
+	clientIP := conn.RemoteAddr().String()
 	defer func() {
-		clientIP := conn.RemoteAddr().String()
-		s.cleanupClientData(clientIP)
+		s.disconnectCh <- clientIP
 		conn.Close()
 	}()
 
@@ -38,81 +113,46 @@ func (s *Server) handleConnection(conn net.Conn) {
 			return
 		}
 
-		if requestType == "store" {
-			s.handleStoreRequest(conn, decoder)
-		} else if requestType == "create" {
-			s.handleCreateRequest(conn, decoder)
-		} else if requestType == "delete" {
-			s.handleDeleteRequest(conn, decoder)
-		} else if requestType == "query" {
+		switch requestType {
+		case "store":
+			s.handleStoreRequest(conn, decoder, clientIP)
+		case "create":
+			s.handleCreateRequest(conn, decoder, clientIP)
+		case "delete":
+			s.handleDeleteRequest(conn, decoder, clientIP)
+		case "query":
 			s.handleQueryRequest(conn, decoder)
-		} else {
+		default:
 			log.Println("Unknown request type:", requestType)
 		}
 	}
 }
 
-func (s *Server) handleStoreRequest(conn net.Conn, decoder *gob.Decoder) {
+func (s *Server) handleStoreRequest(conn net.Conn, decoder *gob.Decoder, clientIP string) {
 	var clientHashes []int
 	if err := decoder.Decode(&clientHashes); err != nil {
 		log.Println("Error decoding data:", err)
 		return
 	}
-
-	clientIP := conn.RemoteAddr().String()
-	for _, hash := range clientHashes {
-		if _, exists := s.hashMap[hash]; !exists {
-			s.hashMap[hash] = []string{}
-		}
-		s.hashMap[hash] = append(s.hashMap[hash], clientIP)
-		s.clientData[clientIP] = append(s.clientData[clientIP], hash)
-	}
-
-	printHashMap(s.hashMap)
+	s.storeCh <- StoreReq{ClientIP: clientIP, Hashes: clientHashes}
 }
 
-func (s *Server) handleCreateRequest(conn net.Conn, decoder *gob.Decoder) {
+func (s *Server) handleCreateRequest(conn net.Conn, decoder *gob.Decoder, clientIP string) {
 	var fileHash int
 	if err := decoder.Decode(&fileHash); err != nil {
 		log.Println("Error decoding file hash:", err)
 		return
 	}
-
-	clientIP := conn.RemoteAddr().String()
-
-	if _, exists := s.hashMap[fileHash]; !exists {
-		s.hashMap[fileHash] = []string{}
-	}
-	s.hashMap[fileHash] = append(s.hashMap[fileHash], clientIP)
-	s.clientData[clientIP] = append(s.clientData[clientIP], fileHash)
-
-	fmt.Printf("File created by %s: Hash %d\n", clientIP, fileHash)
+	s.createCh <- UpdateReq{ClientIP: clientIP, Hash: fileHash}
 }
 
-func (s *Server) handleDeleteRequest(conn net.Conn, decoder *gob.Decoder) {
+func (s *Server) handleDeleteRequest(conn net.Conn, decoder *gob.Decoder, clientIP string) {
 	var fileHash int
 	if err := decoder.Decode(&fileHash); err != nil {
 		log.Println("Error decoding file hash:", err)
 		return
 	}
-
-	clientIP := conn.RemoteAddr().String()
-
-	if ips, exists := s.hashMap[fileHash]; exists {
-		for i, ip := range ips {
-			if ip == clientIP {
-				s.hashMap[fileHash] = append(ips[:i], ips[i+1:]...)
-				break
-			}
-		}
-		if len(s.hashMap[fileHash]) == 0 {
-			delete(s.hashMap, fileHash)
-		}
-	}
-
-	s.clientData[clientIP] = removeFromSlice(s.clientData[clientIP], fileHash)
-
-	fmt.Printf("File deleted by %s: Hash %d\n", clientIP, fileHash)
+	s.deleteCh <- UpdateReq{ClientIP: clientIP, Hash: fileHash}
 }
 
 func (s *Server) handleQueryRequest(conn net.Conn, decoder *gob.Decoder) {
@@ -122,7 +162,10 @@ func (s *Server) handleQueryRequest(conn net.Conn, decoder *gob.Decoder) {
 		return
 	}
 
-	ips := s.hashMap[hash]
+	respChan := make(chan []string)
+	s.queryCh <- QueryReq{Hash: hash, RespChan: respChan}
+
+	ips := <-respChan
 
 	encoder := gob.NewEncoder(conn)
 	encoder.Encode(ips)
@@ -149,7 +192,6 @@ func (s *Server) cleanupClientData(clientIP string) {
 	}
 
 	delete(s.clientData, clientIP)
-
 	log.Printf("Cleaned up data for client: %s\n", clientIP)
 }
 
@@ -175,6 +217,9 @@ func removeFromSlice(slice []int, val int) []int {
 
 func main() {
 	server := NewServer()
+
+	go server.Run()
+
 	ln, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		log.Fatal(err)

@@ -1,1 +1,6 @@
-
+O objetivo das mudanças feitas no código foi principalmente, aplicar controle de concorrência nas go routines utilizadas para fazer a comunicação client-client e client - server.
+Primeiramente, criamos no server canais responsáveis por enviar informações sobre as operações básicas do sistema: storech, createch, querych, e deletech, além do disconectch, responsável por limpar os dados do cliente depois de ele se desconectar.
+Todos esses canais são gerenciados por uma função chamada run() que utiliza polling para selecionar o canal a ser utilizado a depender da operação, e os handlers de server despacham as informações para os canais.
+O gerente do servidor é iniciado como uma go routine a parte, para que possa gerir requests de múltiplos clients simultaneamente
+Já no client, criamos canais responsáveis pela comunicação interna, sendo eles putch e getch, e seguindo a mesma lógica do server, criamos uma função gerenciadora chamada run(), que gerencia ambos os canais utilizados pelo client para as operações de atualização e query do mapa de arquivos do client.
+Ademais, todas as informações dentro do client são despachadas para o canal, e o gerenciador também é inicializado como uma go routine a parte.
